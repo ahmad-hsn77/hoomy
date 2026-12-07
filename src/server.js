@@ -1,3 +1,5 @@
+import { queueAdminMessage, pendingAdminMessages, acknowledgeAdminMessage, importLegacyAdminMessages } from './admin-inbox.js';
+import { sendLocalizedNotification } from './notification-language.js';
 import 'dotenv/config';
 import { HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -179,6 +181,7 @@ const db = {
   passwordResetRequests: [],
   adminAuditLogs: [],
   notificationLogs: [],
+  adminMessages: [],
   adminUsers: [],
   feedback: [],
   activityNotifications: [],
@@ -496,7 +499,7 @@ function normalize(value) {
 }
 
 function publicUser(user) {
-  const { passwordHash, firebasePhoneUid, verifiedPhone, phoneResetAuthTime, authVersion, fcmTokens, ...safeUser } = user;
+  const { passwordHash, firebasePhoneUid, verifiedPhone, phoneResetAuthTime, authVersion, fcmTokens, fcmTokenLanguages, ...safeUser } = user;
   return {
     ...safeUser,
     notificationPreferences: {
@@ -1362,6 +1365,7 @@ function tokensForUsers(users) {
       token,
       userId: idOf(user.id),
       userName: user.name,
+      languageCode: user.fcmTokenLanguages?.[token] || 'en',
     }))
   );
 }
@@ -1739,7 +1743,7 @@ function alertRecipientUserIds({ house, alert, creatorId }) {
 
 async function sendAlertPush({ house, alert, creator }) {
   const emergency = alert.emergency === true;
-  const title = emergency ? `Emergency need: ${alert.title}` : `House need: ${alert.title}`;
+  const title = alert.type === 'announcement' ? `Family announcement: ${alert.title}` : emergency ? `Emergency need: ${alert.title}` : `House need: ${alert.title}`;
   const body = alert.note || `${creator.name} added a house need.`;
   if (!firebaseMessaging) {
     console.warn('Alert push skipped: Firebase Admin is not configured');
@@ -1785,9 +1789,11 @@ async function sendAlertPush({ house, alert, creator }) {
       tokens,
       data: pushData({
         type: 'alertCreated',
+        alertType: alert.type || 'need',
         alertId: alert.id,
         houseId: house.id,
         title: alert.title,
+        note: alert.note || '',
         body,
         createdBy: creator.id,
         emergency: emergency ? 'true' : 'false',
@@ -1823,7 +1829,7 @@ async function sendAlertPush({ house, alert, creator }) {
       visibility: 'public',
     };
 
-    const response = await firebaseMessaging.sendEachForMulticast(payload);
+    const response = await sendLocalizedNotification(firebaseMessaging, payload, tokenOwners);
     removeBadPushTokens(tokens, response);
     logPushFailures('Alert', response, tokenOwners);
     logPushResult('Alert', response, {
@@ -1902,7 +1908,7 @@ async function sendReminderPush({ house, reminder, creator }) {
   }
 
   try {
-    const response = await firebaseMessaging.sendEachForMulticast({
+    const response = await sendLocalizedNotification(firebaseMessaging, {
       tokens,
       notification: { title, body },
       data: pushData({
@@ -1910,6 +1916,7 @@ async function sendReminderPush({ house, reminder, creator }) {
         reminderId: reminder.id,
         houseId: house.id,
         title: reminder.title,
+        note: reminder.note || '',
         body,
         dueAt: reminder.dueAt,
         ringTimes: JSON.stringify(reminder.ringTimes || []),
@@ -1942,7 +1949,7 @@ async function sendReminderPush({ house, reminder, creator }) {
           },
         },
       },
-    });
+    }, tokenOwners);
 
     removeBadPushTokens(tokens, response);
     logPushFailures('Reminder', response, tokenOwners);
@@ -2584,9 +2591,31 @@ function feedbackForUser(item) {
     frequency: item.frequency, network: item.network, steps: item.steps,
     deviceModel: item.deviceModel, osVersion: item.osVersion, language: item.language,
     createdAt: item.createdAt, updatedAt: item.updatedAt,
+    unreadCount: feedbackUserUnread(item),
     replies: (item.replies || []).map(({ id, author, text, createdAt }) => ({ id, author, text, createdAt })),
   };
 }
+
+function feedbackUserUnread(item) {
+  return Math.max(0, (item.replies || []).filter((reply) => reply.author === 'support').length -
+    (item.userReadReplyCount || 0));
+}
+
+app.get('/feedback-unread', requireAuth, (req, res) => {
+  res.json({ unreadCount: db.feedback.filter((item) => item.userId === req.user.id)
+    .reduce((total, item) => total + feedbackUserUnread(item), 0) });
+});
+
+app.post('/feedback/:id/read', requireAuth, asyncRoute(async (req, res) => {
+  const item = db.feedback.find((entry) => entry.id === req.params.id && entry.userId === req.user.id);
+  if (!item) return res.status(404).json({ message: 'Report not found' });
+  const count = Number(req.body.count);
+  if (!Number.isInteger(count) || count < 0) return res.status(400).json({ message: 'Invalid reply count' });
+  item.userReadReplyCount = Math.max(item.userReadReplyCount || 0,
+    Math.min(count, (item.replies || []).filter((reply) => reply.author === 'support').length));
+  await persistDbNow();
+  res.json({ ok: true });
+}));
 
 app.get('/feedback', requireAuth, (req, res) => {
   const items = db.feedback.filter((item) => item.userId === req.user.id)
@@ -2651,7 +2680,18 @@ app.get('/admin/notifications', requireAdmin, (_req, res) => {
   });
 });
 
-app.post('/admin/notifications/send', requireAdmin, async (req, res) => {
+app.get('/admin/announcements', requireAdmin, (_req, res) => {
+  res.json({
+    users: db.users.map((user) => ({ id: user.id, name: user.name,
+      email: user.email || null, phone: user.phone || null })),
+    items: db.adminMessages.map(({ id, title, body, createdAt, recipientIds, readBy }) => ({
+      id, title, body, createdAt, recipientCount: recipientIds.length,
+      readCount: readBy.length,
+    })),
+  });
+});
+
+app.post(['/admin/announcements', '/admin/notifications/send'], requireAdmin, async (req, res) => {
   const title = req.body.title?.toString().trim();
   const body = req.body.body?.toString().trim();
   const target = req.body.target === 'selected' ? 'selected' : 'all';
@@ -2660,38 +2700,60 @@ app.post('/admin/notifications/send', requireAdmin, async (req, res) => {
   if (!title || !body) {
     return res.status(400).json({ message: 'Notification title and body are required' });
   }
+  if (title.length > 80 || body.length > 3000) {
+    return res.status(400).json({ message: 'Use up to 80 characters for the title and 3000 for the message' });
+  }
   if (target === 'selected' && userIds.length === 0) {
     return res.status(400).json({ message: 'Choose at least one user' });
   }
 
-  const recipients = db.users.filter((user) => {
-    const hasTokens = (user.fcmTokens || []).length > 0;
-    if (!hasTokens) return false;
-    return target === 'all' || userIds.includes(idOf(user.id));
-  });
+  const recipients = db.users.filter((user) =>
+    target === 'all' || userIds.includes(idOf(user.id)));
+  if (!recipients.length) return res.status(400).json({ message: 'No recipients found' });
 
   try {
-    const result = await sendAdminNotification({
-      recipients,
-      title,
-      body,
-      data: {
-        sentByAdminId: req.adminActor.id,
-        sentByAdminName: req.adminActor.name,
-        target,
-      },
-    });
+    const message = queueAdminMessage(db, { recipients, title, body });
+    // Persist independently of FCM, including recipients without a push token.
+    await persistDbNow();
+    let result;
+    try {
+      result = await sendAdminNotification({
+        recipients, title, body,
+        data: {
+          adminMessageId: message.id,
+          sentByAdminId: req.adminActor.id,
+          sentByAdminName: req.adminActor.name,
+          target,
+        },
+      });
+    } catch (error) {
+      result = { successCount: 0, failureCount: 0,
+        recipientCount: recipients.length, tokenCount: 0,
+        pushError: error.message || 'Push delivery unavailable' };
+    }
     recordAdminAction(req, 'notification.sent', {
-      type: 'notification',
-      id: uuid(),
-      description: `Notification sent to ${result.recipientCount} users`,
-      tone: result.failureCount > 0 ? 'warning' : 'success',
+      type: 'notification', id: message.id,
+      description: `Admin message saved for ${recipients.length} users`,
+      tone: result.pushError || result.failureCount > 0 ? 'warning' : 'success',
     });
-    res.json({ ok: true, ...result });
+    res.json({ ok: true, ...result, adminMessageId: message.id,
+      inAppRecipientCount: recipients.length });
   } catch (error) {
     res.status(error.statusCode || 500).json({ message: error.message || 'Could not send notification' });
   }
 });
+
+app.get('/users/me/admin-messages', requireAuth, (req, res) => {
+  res.json({ items: pendingAdminMessages(db, req.user.id) });
+});
+
+app.post('/users/me/admin-messages/:messageId/read', requireAuth, asyncRoute(async (req, res) => {
+  if (!acknowledgeAdminMessage(db, req.user.id, req.params.messageId)) {
+    return res.status(404).json({ message: 'Admin message not found' });
+  }
+  await persistDbNow();
+  res.json({ ok: true });
+}));
 
 app.get('/admin/versions', requireAdmin, (_req, res) => {
   res.json(db.appVersionPolicy);
@@ -3024,6 +3086,8 @@ app.post('/devices/fcm-token', requireAuth, (req, res) => {
   }
   req.user.fcmTokens = req.user.fcmTokens || [];
   if (!req.user.fcmTokens.includes(token)) req.user.fcmTokens.push(token);
+  req.user.fcmTokenLanguages ||= {};
+  req.user.fcmTokenLanguages[token] = req.body.languageCode === 'ar' ? 'ar' : 'en';
   persistDb();
 
   res.json({ ok: true, tokenCount: req.user.fcmTokens.length });
@@ -3386,6 +3450,11 @@ app.post('/houses/:houseId/notifications/read', requireAuth, requireHouseMember,
 }));
 
 app.post('/houses/:houseId/alerts', requireAuth, requireHouseMember, asyncRoute(async (req, res) => {
+  const type = req.body.type || 'need';
+  if (!['need', 'announcement'].includes(type)) return res.status(400).json({ message: 'Invalid request type' });
+  const announcement = type === 'announcement';
+  const title = typeof req.body.title === 'string' ? req.body.title.trim() : '';
+  if (!title || title.length > 2000) return res.status(400).json({ message: 'Title must be 1–2000 characters' });
   const targetMemberIds = Array.isArray(req.body.targetMemberIds)
     ? [...req.body.targetMemberIds]
     : [];
@@ -3393,11 +3462,13 @@ app.post('/houses/:houseId/alerts', requireAuth, requireHouseMember, asyncRoute(
   const alert = {
     id: uuid(),
     houseId: req.house.id,
-    title: req.body.title,
-    note: req.body.note || '',
-    emergency: Boolean(req.body.emergency),
-    quantity: req.body.quantity || null,
-    targetMemberIds,
+    title,
+    type,
+    ...(announcement ? { replies: [] } : {}),
+    note: announcement ? '' : req.body.note || '',
+    emergency: !announcement && Boolean(req.body.emergency),
+    quantity: announcement ? null : req.body.quantity || null,
+    targetMemberIds: announcement ? [] : targetMemberIds,
     createdBy: req.user.id,
     status: 'open',
     bought: null,
@@ -3409,7 +3480,7 @@ app.post('/houses/:houseId/alerts', requireAuth, requireHouseMember, asyncRoute(
   await createHouseMessage({
     houseId: req.house.id,
     senderId: req.user.id,
-    text: alert.emergency ? `Emergency need: ${alert.title}` : `Need added: ${alert.title}`,
+    text: announcement ? `Family announcement: ${alert.title}` : alert.emergency ? `Emergency need: ${alert.title}` : `Need added: ${alert.title}`,
     system: true,
     notify: false,
   });
@@ -3419,9 +3490,29 @@ app.post('/houses/:houseId/alerts', requireAuth, requireHouseMember, asyncRoute(
   res.status(201).json(alert);
 }));
 
+app.post('/houses/:houseId/alerts/:alertId/replies', requireAuth, requireHouseMember, asyncRoute(async (req, res) => {
+  const alert = db.alerts.find((item) => item.id === req.params.alertId && item.houseId === req.house.id);
+  if (!alert) return res.status(404).json({ message: 'Announcement not found' });
+  if (alert.type !== 'announcement') return res.status(400).json({ message: 'Only family announcements accept replies' });
+  const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+  if (!text || text.length > 1000 || req.body.replyToMessageId || req.body.replyTo) {
+    return res.status(400).json({ message: 'Reply must be 1–1000 characters and belong to the announcement' });
+  }
+  alert.replies ||= [];
+  if (alert.replies.length >= 1000 || alert.replies.filter((reply) => reply.userId === req.user.id &&
+      dateMs(reply.createdAt) > Date.now() - 3600000).length >= 30) {
+    return res.status(429).json({ message: 'Please try again later' });
+  }
+  alert.replies.push({ id: uuid(), userId: req.user.id, text, createdAt: new Date().toISOString() });
+  await persistDbNow();
+  houseChannel(req.house.id).emit('alertUpdated', alert);
+  res.status(201).json(alert);
+}));
+
 app.post('/houses/:houseId/alerts/:alertId/bought', requireAuth, requireHouseMember, asyncRoute(async (req, res) => {
   const alert = db.alerts.find((item) => item.id === req.params.alertId && item.houseId === req.house.id);
   if (!alert) return res.status(404).json({ message: 'Alert not found' });
+  if (alert.type === 'announcement') return res.status(400).json({ message: 'Announcements cannot be marked bought' });
 
   alert.status = 'bought';
   alert.bought = {
@@ -3906,6 +3997,7 @@ await connectDataStore().catch((error) => {
 });
 // Copy legacy Hoomy action messages into the notification feed once. Keep the
 // source records archived for recovery; chat endpoints exclude system records.
+importLegacyAdminMessages(db);
 const activityIds = new Set(db.activityNotifications.map((item) => item.id));
 for (const message of db.messages) {
   if (!message.system || activityIds.has(message.id)) continue;
