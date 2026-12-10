@@ -1,4 +1,4 @@
-import { queueAdminMessage, pendingAdminMessages, acknowledgeAdminMessage, importLegacyAdminMessages } from './admin-inbox.js';
+import { queueAdminMessage, needsAdminUpdate, pendingAdminMessages, acknowledgeAdminMessage, importLegacyAdminMessages } from './admin-inbox.js';
 import { sendLocalizedNotification } from './notification-language.js';
 import 'dotenv/config';
 import { HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
@@ -862,24 +862,10 @@ function updateUserClientInfo(user, { appVersion, platform } = {}) {
 }
 
 function adminUserSummary(user) {
-  const memberships = db.houses
-    .flatMap((house) =>
-      house.members
-        .filter((member) => idOf(member.userId) === idOf(user.id))
-        .map((member) => ({ house, member }))
-    );
   return {
-    ...publicUser(user),
-    houseCount: memberships.length,
-    houses: memberships.map(({ house, member }) => ({
-      id: house.id,
-      name: house.name,
-      code: house.specialNumber,
-      role: member.relation || member.role || 'Member',
-      admin: member.admin === true,
-    })),
+    id: user.id, name: 'User ' + idOf(user.id).slice(0, 8),
+    houseCount: housesForUser(user.id).length,
     status: user.status || 'active',
-    lastActiveAt: user.lastActiveAt || user.updatedAt || user.createdAt || null,
     lastAppVersion: user.lastAppVersion || null,
     lastPlatform: user.lastPlatform || null,
   };
@@ -949,8 +935,8 @@ function adminAlertSummary(alert) {
   const creator = userForId(alert.createdBy);
   return {
     ...alert,
-    houseName: house?.name || 'Unknown house',
-    requesterName: creator?.name || 'Unknown member',
+    houseName: 'House ' + idOf(house?.id).slice(0, 8),
+    requesterName: 'User ' + idOf(creator?.id).slice(0, 8),
     completedByName: alert.bought ? userForId(alert.bought.by)?.name || alert.bought.byName || 'Former member' : null,
   };
 }
@@ -962,7 +948,7 @@ function adminMessageSummary(message) {
   return {
     ...messageForClient(message),
     houseName: house?.name || 'Unknown house',
-    senderName: sender?.name || 'System',
+    senderName: 'User ' + idOf(sender?.id).slice(0, 8),
     moderationStatus: message.moderationStatus || (reported ? 'reported' : 'normal'),
     risk: reported ? 'Needs review' : message.system ? 'System' : 'Normal',
   };
@@ -975,7 +961,7 @@ function adminReminderSummary(reminder) {
   return {
     ...reminder,
     houseName: house?.name || 'Unknown house',
-    creatorName: creator?.name || 'Unknown member',
+    creatorName: 'User ' + idOf(creator?.id).slice(0, 8),
     state,
     deliveryStatus: reminder.deliveryStatus || (state === 'active' ? 'scheduled' : state),
   };
@@ -1024,11 +1010,11 @@ function recentAdminActivity() {
     ...db.messages.slice(-20).map((message) => ({
       id: message.id,
       type: message.system ? 'message.system' : 'message.created',
-      description: `${userForId(message.senderId)?.name || 'System'} in ${houseForId(message.houseId)?.name || 'Unknown house'}`,
+      description: 'Household message activity',
       at: message.createdAt,
       tone: message.system ? 'warning' : 'success',
     })),
-    ...db.adminAuditLogs,
+...db.adminAuditLogs.map((entry) => ({ ...entry, description: entry.type || 'Admin action' })),
   ];
   return systemEvents.sort((a, b) => dateMs(b.at) - dateMs(a.at)).slice(0, 20);
 }
@@ -1693,6 +1679,7 @@ async function sendMessagePush({ house, message, sender, bodyOverride = null }) 
         priority: 'high',
         notification: {
           channelId: notificationChannels.chatMessages,
+          tag: 'hoomy-family-chat',
           icon: 'ic_notification_house',
           sound: 'default',
           priority: 'high',
@@ -2221,7 +2208,7 @@ app.patch('/admin/users/:userId/status', requireAdmin, (req, res) => {
   recordAdminAction(req, 'user.status.updated', {
     type: 'user',
     id: user.id,
-    description: `${user.name} set to ${status}`,
+    description: `User ${user.id} set to ${status}`,
     tone: status === 'suspended' ? 'warning' : 'success',
   });
   persistDb();
@@ -2271,6 +2258,7 @@ app.post('/admin/needs/:needId/access', requireAdmin, requireSuperAdmin, asyncRo
   if (reason.length < 15 || reason.length > 1000) return res.status(400).json({ message: 'Provide an investigation reason between 15 and 1000 characters.' });
   const alert = db.alerts.find((item) => item.id === req.params.needId);
   if (!alert) return res.status(404).json({ message: 'Request not found' });
+  if (!db.feedback.some((report) => report.needId === alert.id && report.houseId === alert.houseId)) return res.status(403).json({ message: 'A user report is required.' });
   recordAdminAction(req, 'need.exceptional_access', { type: 'need', id: alert.id, description: reason });
   await persistDbNow();
   res.set('Cache-Control', 'no-store');
@@ -2278,8 +2266,8 @@ app.post('/admin/needs/:needId/access', requireAdmin, requireSuperAdmin, asyncRo
 }));
 
 function reportedMessage(message) {
-  return message.reported === true || message.userReportedAt != null ||
-    message.moderationStatus === 'reported' || message.reportedForModeration === true;
+  return db.feedback.some((report) => report.messageId === message.id &&
+    report.houseId === message.houseId && report.sharedMessage === true);
 }
 
 app.post('/admin/messages/:messageId/access', requireAdmin, requireSuperAdmin, asyncRoute(async (req, res) => {
@@ -2289,6 +2277,7 @@ app.post('/admin/messages/:messageId/access', requireAdmin, requireSuperAdmin, a
   }
   const message = db.messages.find((item) => idOf(item.id) === idOf(req.params.messageId));
   if (!message) return res.status(404).json({ message: 'Message not found' });
+  if (!reportedMessage(message)) return res.status(403).json({ message: 'A user report sharing this message is required.' });
   recordAdminAction(req, 'message.exceptional_access', {
     type: 'message', id: message.id, description: reason,
   });
@@ -2425,7 +2414,7 @@ app.get('/admin/feedback/unread', requireAdmin, requireAdminPermission('reports:
 app.get('/admin/feedback/:id', requireAdmin, requireAdminPermission('reports:view'), (req, res) => {
   const item = db.feedback.find((entry) => entry.id === req.params.id);
   if (!item) return res.status(404).json({ message: 'Report not found' });
-  res.json({ ...feedbackForUser(item), userName: userForId(item.userId)?.name || 'Member',
+  res.json({ ...feedbackForUser(item), userName: 'User ' + idOf(item.userId).slice(0, 8),
     appVersion: item.appVersion, platform: item.platform, userActivityCount: feedbackUserActivityCount(item), adminUnreadCount: feedbackAdminUnread(item) });
 });
 
@@ -2460,7 +2449,7 @@ app.get('/admin/reports', requireAdmin, requireAdminPermission('reports:view'), 
     userActivityCount: feedbackUserActivityCount(item), adminUnreadCount: feedbackAdminUnread(item),
     title: item.type === 'problem' ? 'Problem report' : item.type === 'idea' ? 'Improvement idea' : 'User feedback',
     summary: item.description + (item.expected ? `\nExpected: ${item.expected}` : ''),
-    houseName: houseForId(item.houseId)?.name || 'No house',
+    houseName: item.houseId ? 'House ' + idOf(item.houseId).slice(0, 8) : 'No house',
     userName: userForId(item.userId)?.name || 'Member',
     type: 'feedback',
   })));
@@ -2667,23 +2656,26 @@ app.get('/admin/notifications', requireAdmin, (_req, res) => {
     tokens: usersWithTokens.reduce((total, user) => total + (user.fcmTokens || []).length, 0),
     users: usersWithTokens.map((user) => ({
       id: user.id,
-      name: user.name,
-      email: user.email || null,
-      phone: user.phone || null,
+      name: 'User ' + idOf(user.id).slice(0, 8),
+      
       tokenRegistered: (user.fcmTokens || []).length > 0,
       tokenCount: (user.fcmTokens || []).length,
       notificationPreferences: publicUser(user).notificationPreferences,
     })),
     firebaseAdminConfigured: Boolean(firebaseMessaging),
     channels: notificationChannels,
-    notificationLogs: db.notificationLogs.slice(0, 100),
+    notificationLogs: db.notificationLogs.slice(0, 100).map((entry) => ({
+      id: entry.id, at: entry.at, type: entry.type, status: entry.status,
+      title: 'Notification delivery', recipientCount: entry.recipientCount,
+      tokenCount: entry.tokenCount,
+    })),
   });
 });
 
 app.get('/admin/announcements', requireAdmin, (_req, res) => {
   res.json({
-    users: db.users.map((user) => ({ id: user.id, name: user.name,
-      email: user.email || null, phone: user.phone || null })),
+    users: db.users.map((user) => ({ id: user.id, name: 'User ' + idOf(user.id).slice(0, 8),
+       })),
     items: db.adminMessages.map(({ id, title, body, createdAt, recipientIds, readBy }) => ({
       id, title, body, createdAt, recipientCount: recipientIds.length,
       readCount: readBy.length,
@@ -2707,12 +2699,16 @@ app.post(['/admin/announcements', '/admin/notifications/send'], requireAdmin, as
     return res.status(400).json({ message: 'Choose at least one user' });
   }
 
+  const targetVersion = req.body.targetVersion?.toString().trim() || null;
+  if (targetVersion && !/^\d+(?:\.\d+)+(?:\+\d+)?$/.test(targetVersion)) {
+    return res.status(400).json({ message: 'Enter a valid update version' });
+  }
   const recipients = db.users.filter((user) =>
-    target === 'all' || userIds.includes(idOf(user.id)));
+    needsAdminUpdate(targetVersion, user.lastAppVersion) && (target === 'all' || userIds.includes(idOf(user.id))));
   if (!recipients.length) return res.status(400).json({ message: 'No recipients found' });
 
   try {
-    const message = queueAdminMessage(db, { recipients, title, body });
+    const message = queueAdminMessage(db, { recipients, title, body, targetVersion });
     // Persist independently of FCM, including recipients without a push token.
     await persistDbNow();
     let result;
@@ -2744,7 +2740,7 @@ app.post(['/admin/announcements', '/admin/notifications/send'], requireAdmin, as
 });
 
 app.get('/users/me/admin-messages', requireAuth, (req, res) => {
-  res.json({ items: pendingAdminMessages(db, req.user.id) });
+  res.json({ items: pendingAdminMessages(db, req.user.id, req.query.currentVersion || req.user.lastAppVersion) });
 });
 
 app.post('/users/me/admin-messages/:messageId/read', requireAuth, asyncRoute(async (req, res) => {
@@ -3506,6 +3502,22 @@ app.post('/houses/:houseId/alerts/:alertId/replies', requireAuth, requireHouseMe
   alert.replies.push({ id: uuid(), userId: req.user.id, text, createdAt: new Date().toISOString() });
   await persistDbNow();
   houseChannel(req.house.id).emit('alertUpdated', alert);
+  createActivityNotification({
+    houseId: req.house.id, actorId: req.user.id,
+    text: req.user.name + ' replied to announcement: ' + alert.title,
+    type: 'announcementReply', targetId: alert.id,
+  });
+  const recipientIds = alertRecipientUserIds({ house: req.house, alert, creatorId: req.user.id });
+  if (alert.createdBy !== req.user.id) recipientIds.push(alert.createdBy);
+  const recipients = db.users.filter((user) => user.id !== req.user.id &&
+    req.house.members.some((member) => idOf(member.userId) === idOf(user.id)) &&
+    recipientIds.includes(idOf(user.id)) && user.notificationPreferences?.needAlerts !== false);
+  void sendAdminNotification({
+    recipients, title: 'New announcement reply',
+    body: req.user.name + ': ' + text,
+    data: { type: 'alertCreated', alertId: alert.id, houseId: req.house.id,
+      title: 'New announcement reply', body: req.user.name + ': ' + text, createdBy: req.user.id },
+  }).catch(() => {});
   res.status(201).json(alert);
 }));
 
@@ -3997,7 +4009,7 @@ await connectDataStore().catch((error) => {
 });
 // Copy legacy Hoomy action messages into the notification feed once. Keep the
 // source records archived for recovery; chat endpoints exclude system records.
-importLegacyAdminMessages(db);
+// Historical push logs are not new general announcements.
 const activityIds = new Set(db.activityNotifications.map((item) => item.id));
 for (const message of db.messages) {
   if (!message.system || activityIds.has(message.id)) continue;
