@@ -1,20 +1,32 @@
 import { randomUUID } from 'node:crypto';
 
-export function queueAdminMessage(db, { recipients, title, body,
+export function needsAdminUpdate(targetVersion, installedVersion) {
+  if (!targetVersion) return true;
+  if (!installedVersion) return false;
+  const parts = value => String(value).split(/[.+-]/).map(part => Number(part) || 0);
+  const target = parts(targetVersion), installed = parts(installedVersion);
+  for (let i = 0; i < Math.max(target.length, installed.length); i++) {
+    const difference = (installed[i] || 0) - (target[i] || 0);
+    if (difference) return difference < 0;
+  }
+  return false;
+}
+
+export function queueAdminMessage(db, { recipients, title, body, targetVersion = null,
   id = randomUUID(), createdAt = new Date().toISOString() }) {
-  const message = { id, title, body, createdAt,
+  const message = { id, title, body, createdAt, ...(targetVersion ? { targetVersion } : {}),
     recipientIds: [...new Set(recipients.map((user) => String(user.id)))], readBy: [] };
   db.adminMessages.unshift(message);
   db.adminMessages = db.adminMessages.slice(0, 500);
   return message;
 }
 
-export function pendingAdminMessages(db, userId) {
+export function pendingAdminMessages(db, userId, installedVersion) {
   return db.adminMessages
     .filter((message) => message.recipientIds.includes(String(userId)) &&
-      !message.readBy.includes(String(userId)))
+      !message.readBy.includes(String(userId)) && needsAdminUpdate(message.targetVersion, installedVersion))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
-    .slice(0, 20)
+    .slice(0, 500)
     .map(({ id, title, body, createdAt }) => ({ id, title, body, createdAt }));
 }
 
