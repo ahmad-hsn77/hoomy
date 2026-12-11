@@ -2199,7 +2199,10 @@ app.get('/admin/users/:userId', requireAdmin, (req, res) => {
 });
 
 const recoveryDigest = token => createHash('sha256').update(token).digest('hex');
-const recoveryPhone = value => String(value || '').replace(/[^0-9]/g, '');
+const recoveryPhone = value => String(value || '')
+  .replace(/[٠-٩]/g, digit => String(digit.charCodeAt(0) - 0x660))
+  .replace(/[۰-۹]/g, digit => String(digit.charCodeAt(0) - 0x6f0))
+  .replace(/[^0-9]/g, '').replace(/^00/, '');
 function supportRecoveryEligible(user) {
   return user && !user.childMode && !user.emailVerifiedAt &&
     (user.status || 'active') === 'active' && user.passwordHash && recoveryPhone(user.phone).length >= 7;
@@ -2218,9 +2221,14 @@ app.post('/admin/users/:userId/recovery', requireAdmin, requireAdminPermission('
   const user = userForId(req.params.userId);
   if (!supportRecoveryEligible(user)) return res.status(400).json({ message: 'Recovery requires an active adult account without verified email, with a saved phone number.' });
   const evidence = typeof req.body.evidence === 'string' ? req.body.evidence.trim() : '';
-  if (req.body.verified !== true || evidence.length < 20 || evidence.length > 1000 ||
-      recoveryPhone(req.body.phone) !== recoveryPhone(user.phone)) {
-    return res.status(400).json({ message: 'Verify control of the saved phone, confirm the full number, and record 20–1000 characters of verification evidence.' });
+  if (req.body.verified !== true) {
+    return res.status(400).json({ field: 'verified', message: 'Tick Phone ownership verified after completing the ownership check.' });
+  }
+  if (evidence.length < 20 || evidence.length > 1000) {
+    return res.status(400).json({ field: 'evidence', message: `Verification evidence must contain 20–1000 characters after trimming spaces. You entered ${evidence.length}.` });
+  }
+  if (recoveryPhone(req.body.phone) !== recoveryPhone(user.phone)) {
+    return res.status(400).json({ field: 'phone', message: 'The phone number does not match this account. Enter the complete saved number, not just its last four digits. Local and country-code formats must match the saved number.' });
   }
   const now = Date.now();
   if ((user.supportRecoveryHistory || []).filter(entry => Date.parse(entry.issuedAt) > now - 3600000).length >= 3) {
