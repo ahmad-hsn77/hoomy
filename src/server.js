@@ -9,6 +9,7 @@ import express from 'express';
 import { applicationDefault, cert, initializeApp } from 'firebase-admin/app';
 import { getMessaging } from 'firebase-admin/messaging';
 import http from 'node:http';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs/promises';
 import jwt from 'jsonwebtoken';
 import { MongoClient } from 'mongodb';
@@ -499,7 +500,7 @@ function normalize(value) {
 }
 
 function publicUser(user) {
-  const { passwordHash, firebasePhoneUid, verifiedPhone, phoneResetAuthTime, authVersion, fcmTokens, fcmTokenLanguages, ...safeUser } = user;
+  const { passwordHash, firebasePhoneUid, verifiedPhone, phoneResetAuthTime, authVersion, fcmTokens, fcmTokenLanguages, supportRecovery, supportRecoveryHistory, ...safeUser } = user;
   return {
     ...safeUser,
     notificationPreferences: {
@@ -863,7 +864,7 @@ function updateUserClientInfo(user, { appVersion, platform } = {}) {
 
 function adminUserSummary(user) {
   return {
-    id: user.id, name: 'User ' + idOf(user.id).slice(0, 8),
+    id: user.id, name: user.name || 'Unnamed user',
     houseCount: housesForUser(user.id).length,
     status: user.status || 'active',
     lastAppVersion: user.lastAppVersion || null,
@@ -935,8 +936,8 @@ function adminAlertSummary(alert) {
   const creator = userForId(alert.createdBy);
   return {
     ...alert,
-    houseName: 'House ' + idOf(house?.id).slice(0, 8),
-    requesterName: 'User ' + idOf(creator?.id).slice(0, 8),
+    houseName: house?.name || 'Unknown house',
+    requesterName: creator?.name || 'Former member',
     completedByName: alert.bought ? userForId(alert.bought.by)?.name || alert.bought.byName || 'Former member' : null,
   };
 }
@@ -948,7 +949,7 @@ function adminMessageSummary(message) {
   return {
     ...messageForClient(message),
     houseName: house?.name || 'Unknown house',
-    senderName: 'User ' + idOf(sender?.id).slice(0, 8),
+    senderName: sender?.name || 'Former member',
     moderationStatus: message.moderationStatus || (reported ? 'reported' : 'normal'),
     risk: reported ? 'Needs review' : message.system ? 'System' : 'Normal',
   };
@@ -961,7 +962,7 @@ function adminReminderSummary(reminder) {
   return {
     ...reminder,
     houseName: house?.name || 'Unknown house',
-    creatorName: 'User ' + idOf(creator?.id).slice(0, 8),
+    creatorName: creator?.name || 'Former member',
     state,
     deliveryStatus: reminder.deliveryStatus || (state === 'active' ? 'scheduled' : state),
   };
@@ -1530,9 +1531,9 @@ async function sendAdminNotification({ recipients, title, body, data = {} }) {
     android: {
       priority: 'high',
       notification: {
-        channelId: notificationChannels.needAlerts,
+        channelId: data.emergency === true ? notificationChannels.emergencyAlerts : notificationChannels.needAlerts,
         icon: 'ic_notification_house',
-        sound: 'default',
+        sound: data.emergency === true ? 'emergency_ring' : 'default',
         priority: 'high',
         visibility: 'public',
       },
@@ -1540,7 +1541,7 @@ async function sendAdminNotification({ recipients, title, body, data = {} }) {
     apns: {
       payload: {
         aps: {
-          sound: 'default',
+          sound: data.emergency === true ? 'emergency_ring.wav' : 'default',
         },
       },
     },
@@ -2089,6 +2090,7 @@ function createHouseCode({ id, name, createdAt }) {
 app.get('/health', (_req, res) => {
   res.json({
     ok: true,
+    capabilities: { adminRealNames: true },
     name: 'hoomy-backend',
     firebaseAdminConfigured: Boolean(firebaseMessaging),
     firebaseConfigStatus,
@@ -2194,6 +2196,86 @@ app.get('/admin/users/:userId', requireAdmin, (req, res) => {
   const user = userForId(req.params.userId);
   if (!user) return res.status(404).json({ message: 'User not found' });
   res.json(adminUserSummary(user));
+});
+
+const recoveryDigest = token => createHash('sha256').update(token).digest('hex');
+const recoveryPhone = value => String(value || '').replace(/[^0-9]/g, '');
+function supportRecoveryEligible(user) {
+  return user && !user.childMode && !user.emailVerifiedAt &&
+    (user.status || 'active') === 'active' && user.passwordHash && recoveryPhone(user.phone).length >= 7;
+}
+app.get('/admin/users/:userId/recovery', requireAdmin, requireAdminPermission('users:recover'), (req, res) => {
+  const user = userForId(req.params.userId);
+  if (!user) return res.status(404).json({ message: 'User not found' });
+  const phone = recoveryPhone(user.phone);
+  res.json({ eligible: Boolean(supportRecoveryEligible(user)),
+    userName: user.name || 'Unnamed user',
+    houseNames: housesForUser(user.id).map(house => house.name || 'Unnamed house'),
+    maskedPhone: phone ? '••••' + phone.slice(-4) : null,
+    history: (user.supportRecoveryHistory || []).map(({ tokenHash, ...entry }) => entry) });
+});
+app.post('/admin/users/:userId/recovery', requireAdmin, requireAdminPermission('users:recover'), asyncRoute(async (req, res) => {
+  const user = userForId(req.params.userId);
+  if (!supportRecoveryEligible(user)) return res.status(400).json({ message: 'Recovery requires an active adult account without verified email, with a saved phone number.' });
+  const evidence = typeof req.body.evidence === 'string' ? req.body.evidence.trim() : '';
+  if (req.body.verified !== true || evidence.length < 20 || evidence.length > 1000 ||
+      recoveryPhone(req.body.phone) !== recoveryPhone(user.phone)) {
+    return res.status(400).json({ message: 'Verify control of the saved phone, confirm the full number, and record 20–1000 characters of verification evidence.' });
+  }
+  const now = Date.now();
+  if ((user.supportRecoveryHistory || []).filter(entry => Date.parse(entry.issuedAt) > now - 3600000).length >= 3) {
+    return res.status(429).json({ message: 'Recovery limit reached. Try again later.' });
+  }
+  const token = randomBytes(32).toString('base64url');
+  const entry = { id: uuid(), issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 600000).toISOString(),
+    actorId: req.adminActor.id, evidence, method: 'manual_saved_phone' };
+  user.supportRecovery = { tokenHash: recoveryDigest(token), expiresAt: entry.expiresAt,
+    authVersion: user.authVersion || 0, phoneHash: recoveryDigest(recoveryPhone(user.phone)), verificationId: entry.id };
+  user.supportRecoveryHistory = [entry, ...(user.supportRecoveryHistory || [])].slice(0, 20);
+  recordAdminAction(req, 'user.recovery_issued', { type: 'user', id: user.id,
+    description: 'Support recovery issued after recorded manual phone verification' });
+  await persistDbNow();
+  res.json({ recoveryPath: '/account-recovery#token=' + token, expiresAt: entry.expiresAt });
+}));
+const supportResetLimits = new Map();
+app.post('/auth/support-reset-password', asyncRoute(async (req, res) => {
+  const now = Date.now();
+  for (const [ip, value] of supportResetLimits) if (value.until <= now) supportResetLimits.delete(ip);
+  const limit = supportResetLimits.get(req.ip) || { count: 0, until: now + 60000 };
+  if (supportResetLimits.size >= 10000 || ++limit.count > 10) return res.status(429).json({ message: 'Please try again later.' });
+  supportResetLimits.set(req.ip, limit);
+  const token = req.body.token;
+  if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token) || !validAuthPassword(req.body.newPassword)) {
+    return res.status(400).json({ message: 'Use the recovery link and a password of 8 characters or more, up to 72 UTF-8 bytes.' });
+  }
+  const digest = recoveryDigest(token);
+  const user = db.users.find(item => item.supportRecovery?.tokenHash &&
+    timingSafeEqual(Buffer.from(item.supportRecovery.tokenHash, 'hex'), Buffer.from(digest, 'hex')));
+  const recovery = user?.supportRecovery;
+  const invalid = () => res.status(401).json({ message: 'Recovery link is invalid or expired. Contact support.' });
+  if (!supportRecoveryEligible(user) || !recovery || Date.parse(recovery.expiresAt) <= now ||
+      recovery.authVersion !== (user.authVersion || 0) || recovery.phoneHash !== recoveryDigest(recoveryPhone(user.phone))) return invalid();
+  const previousHash = user.passwordHash;
+  const hash = await bcrypt.hash(req.body.newPassword, 10);
+  if (user.supportRecovery !== recovery || user.passwordHash !== previousHash ||
+      !supportRecoveryEligible(user) || recovery.phoneHash !== recoveryDigest(recoveryPhone(user.phone)) || Date.parse(recovery.expiresAt) <= Date.now()) return invalid();
+  user.passwordHash = hash;
+  user.authVersion = (user.authVersion || 0) + 1;
+  user.supportRecovery = null;
+  user.fcmTokens = [];
+  const entry = user.supportRecoveryHistory?.find(item => item.id === recovery.verificationId);
+  if (entry) entry.completedAt = new Date().toISOString();
+  io.in('session:' + user.id).disconnectSockets(true);
+  await persistDbNow();
+  res.json({ ok: true });
+}));
+app.get('/account-recovery', (_req, res) => {
+  res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'" });
+  res.type('html').send(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hoomy account recovery</title>
+  <style>body{font:16px system-ui;background:#f3fbf7;color:#193b32;max-width:420px;margin:10vh auto;padding:24px}form{background:white;border:1px solid #d7e8df;border-radius:24px;padding:28px}label,input,button{display:block;box-sizing:border-box;width:100%}input,button{font:inherit;padding:14px;border:1px solid #ccdcd4;border-radius:12px;margin:10px 0 20px}button{background:#0f766e;color:white}p{line-height:1.6}</style>
+  <form id="recovery"><h1>Choose a new password</h1><p>Support has verified your recovery request. This link can be used once and expires in 10 minutes.</p><label>New password<input id="password" type="password" minlength="8" required autocomplete="new-password"></label><label>Confirm password<input id="confirm" type="password" minlength="8" required autocomplete="new-password"></label><button>Reset password</button><p id="status" role="status"></p></form>
+  <script>const token=new URLSearchParams(location.hash.slice(1)).get('token');history.replaceState(null,'',location.pathname);const form=document.querySelector('form'),status=document.querySelector('#status');if(!token){status.textContent='Open the complete recovery link provided by support.';form.querySelector('button').disabled=true;}form.onsubmit=async event=>{event.preventDefault();const password=document.querySelector('#password').value;if(password!==document.querySelector('#confirm').value){status.textContent='Passwords do not match.';return;}const button=form.querySelector('button');button.disabled=true;try{const response=await fetch(new URL('auth/support-reset-password',location.href),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,newPassword:password})});const result=await response.json();if(!response.ok)throw Error(result.message);form.reset();status.textContent='Password reset. Return to Hoomy and sign in with your new password.';}catch(error){status.textContent=error.message||'Could not reset. Try again.';button.disabled=false;}};</script></html>`);
 });
 
 app.patch('/admin/users/:userId/status', requireAdmin, (req, res) => {
@@ -2414,7 +2496,7 @@ app.get('/admin/feedback/unread', requireAdmin, requireAdminPermission('reports:
 app.get('/admin/feedback/:id', requireAdmin, requireAdminPermission('reports:view'), (req, res) => {
   const item = db.feedback.find((entry) => entry.id === req.params.id);
   if (!item) return res.status(404).json({ message: 'Report not found' });
-  res.json({ ...feedbackForUser(item), userName: 'User ' + idOf(item.userId).slice(0, 8),
+  res.json({ ...feedbackForUser(item), userName: userForId(item.userId)?.name || 'Former member',
     appVersion: item.appVersion, platform: item.platform, userActivityCount: feedbackUserActivityCount(item), adminUnreadCount: feedbackAdminUnread(item) });
 });
 
@@ -2449,7 +2531,7 @@ app.get('/admin/reports', requireAdmin, requireAdminPermission('reports:view'), 
     userActivityCount: feedbackUserActivityCount(item), adminUnreadCount: feedbackAdminUnread(item),
     title: item.type === 'problem' ? 'Problem report' : item.type === 'idea' ? 'Improvement idea' : 'User feedback',
     summary: item.description + (item.expected ? `\nExpected: ${item.expected}` : ''),
-    houseName: item.houseId ? 'House ' + idOf(item.houseId).slice(0, 8) : 'No house',
+    houseName: item.houseId ? houseForId(item.houseId)?.name || 'Unknown house' : 'No house',
     userName: userForId(item.userId)?.name || 'Member',
     type: 'feedback',
   })));
@@ -2656,7 +2738,7 @@ app.get('/admin/notifications', requireAdmin, (_req, res) => {
     tokens: usersWithTokens.reduce((total, user) => total + (user.fcmTokens || []).length, 0),
     users: usersWithTokens.map((user) => ({
       id: user.id,
-      name: 'User ' + idOf(user.id).slice(0, 8),
+      name: user.name || 'Unnamed user',
       
       tokenRegistered: (user.fcmTokens || []).length > 0,
       tokenCount: (user.fcmTokens || []).length,
@@ -2674,14 +2756,34 @@ app.get('/admin/notifications', requireAdmin, (_req, res) => {
 
 app.get('/admin/announcements', requireAdmin, (_req, res) => {
   res.json({
-    users: db.users.map((user) => ({ id: user.id, name: 'User ' + idOf(user.id).slice(0, 8),
+    users: db.users.map((user) => ({ id: user.id, name: user.name || 'Unnamed user',
        })),
-    items: db.adminMessages.map(({ id, title, body, createdAt, recipientIds, readBy }) => ({
-      id, title, body, createdAt, recipientCount: recipientIds.length,
+    items: db.adminMessages.map(({ id, title, body, createdAt, recipientIds, readBy, emergency, active }) => ({
+      id, title, body, createdAt, active: active !== false, emergency: emergency === true, recipientCount: recipientIds.length,
       readCount: readBy.length,
     })),
   });
 });
+
+app.get('/admin/announcements/:id/availability', requireAdmin, (req, res) => {
+  const message = db.adminMessages.find(item => item.id === req.params.id);
+  if (!message) return res.json({ available: false, status: 'not_found', pendingCount: 0 });
+  if (message.active === false) return res.json({ available: false, active: false, status: 'disabled', pendingCount: 0 });
+  const pendingCount = db.users.filter(user => message.recipientIds.includes(String(user.id)) &&
+    !message.readBy.includes(String(user.id)) && needsAdminUpdate(message.targetVersion, user.lastAppVersion)).length;
+  res.json({ available: pendingCount > 0, status: pendingCount ? 'available' : 'no_pending_recipients', pendingCount });
+});
+
+app.patch('/admin/announcements/:id/availability', requireAdmin, asyncRoute(async (req, res) => {
+  if (typeof req.body.active !== 'boolean') return res.status(400).json({ message: 'active must be true or false' });
+  const message = db.adminMessages.find(item => item.id === req.params.id);
+  if (!message) return res.status(404).json({ message: 'Announcement not found' });
+  message.active = req.body.active;
+  await persistDbNow();
+  recordAdminAction(req, 'announcement.availability_changed', { type: 'notification', id: message.id,
+    description: message.active ? 'Announcement activated' : 'Announcement deactivated' });
+  res.json({ ok: true, active: message.active });
+}));
 
 app.post(['/admin/announcements', '/admin/notifications/send'], requireAdmin, async (req, res) => {
   const title = req.body.title?.toString().trim();
@@ -2708,7 +2810,9 @@ app.post(['/admin/announcements', '/admin/notifications/send'], requireAdmin, as
   if (!recipients.length) return res.status(400).json({ message: 'No recipients found' });
 
   try {
-    const message = queueAdminMessage(db, { recipients, title, body, targetVersion });
+    const notificationOnly = req.body.deliveryMode === 'notificationOnly';
+    const message = notificationOnly ? { id: uuid(), emergency: req.body.emergency === true } :
+      queueAdminMessage(db, { recipients, title, body, targetVersion, emergency: req.body.emergency === true });
     // Persist independently of FCM, including recipients without a push token.
     await persistDbNow();
     let result;
@@ -2716,24 +2820,27 @@ app.post(['/admin/announcements', '/admin/notifications/send'], requireAdmin, as
       result = await sendAdminNotification({
         recipients, title, body,
         data: {
-          adminMessageId: message.id,
+          emergency: message.emergency === true,
+          ...(notificationOnly ? { deliveryMode: 'notificationOnly' } : { adminMessageId: message.id }),
           sentByAdminId: req.adminActor.id,
           sentByAdminName: req.adminActor.name,
           target,
         },
       });
     } catch (error) {
+      if (notificationOnly) throw error;
       result = { successCount: 0, failureCount: 0,
         recipientCount: recipients.length, tokenCount: 0,
         pushError: error.message || 'Push delivery unavailable' };
     }
     recordAdminAction(req, 'notification.sent', {
       type: 'notification', id: message.id,
-      description: `Admin message saved for ${recipients.length} users`,
+      description: notificationOnly ? `Push-only notification sent to ${recipients.length} users` : `Admin message saved for ${recipients.length} users`,
       tone: result.pushError || result.failureCount > 0 ? 'warning' : 'success',
     });
-    res.json({ ok: true, ...result, adminMessageId: message.id,
-      inAppRecipientCount: recipients.length });
+    res.json({ ok: true, ...result, deliveryMode: notificationOnly ? 'notificationOnly' : 'announcement',
+      ...(notificationOnly ? {} : { adminMessageId: message.id }),
+      inAppRecipientCount: notificationOnly ? 0 : recipients.length });
   } catch (error) {
     res.status(error.statusCode || 500).json({ message: error.message || 'Could not send notification' });
   }
@@ -2813,6 +2920,18 @@ app.get('/admin/admin-users', requireAdmin, (_req, res) => {
   });
 });
 
+app.patch('/admin/admin-users/:id/recovery-permission', requireAdmin, requireSuperAdmin, asyncRoute(async (req, res) => {
+  const admin = db.adminUsers.find(item => item.id === req.params.id);
+  if (!admin || admin.role === 'super_admin') return res.status(400).json({ message: 'Choose a regular support operator' });
+  if (typeof req.body.allowed !== 'boolean') return res.status(400).json({ message: 'allowed must be boolean' });
+  admin.permissions = (admin.permissions || []).filter(permission => permission !== 'users:recover');
+  if (req.body.allowed) admin.permissions.push('users:recover');
+  recordAdminAction(req, 'admin.recovery_permission_changed', { type: 'admin', id: admin.id,
+    description: req.body.allowed ? 'Account recovery permission granted' : 'Account recovery permission removed' });
+  await persistDbNow();
+  res.json({ ok: true });
+}));
+
 app.post('/admin/admin-users', requireAdmin, requireSuperAdmin, async (req, res) => {
   const name = req.body.name?.toString().trim();
   const email = req.body.email?.toString().trim().toLowerCase();
@@ -2825,6 +2944,8 @@ app.post('/admin/admin-users', requireAdmin, requireSuperAdmin, async (req, res)
     : role === 'super_admin'
       ? superAdminPermissions
       : ['overview:view', 'users:view', 'houses:view', 'needs:view', 'reports:view'];
+
+  if (req.body.allowRecovery === true && !permissions.includes('users:recover')) permissions.push('users:recover');
 
   if (!name || !email || !password) {
     return res.status(400).json({ message: 'Name, email, and password are required' });
@@ -3462,7 +3583,7 @@ app.post('/houses/:houseId/alerts', requireAuth, requireHouseMember, asyncRoute(
     type,
     ...(announcement ? { replies: [] } : {}),
     note: announcement ? '' : req.body.note || '',
-    emergency: !announcement && Boolean(req.body.emergency),
+    emergency: Boolean(req.body.emergency),
     quantity: announcement ? null : req.body.quantity || null,
     targetMemberIds: announcement ? [] : targetMemberIds,
     createdBy: req.user.id,
