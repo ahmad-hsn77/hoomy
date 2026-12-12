@@ -1,5 +1,5 @@
 import { queueAdminMessage, needsAdminUpdate, pendingAdminMessages, acknowledgeAdminMessage, importLegacyAdminMessages } from './admin-inbox.js';
-import { sendLocalizedNotification } from './notification-language.js';
+import { sendLocalizedNotification, chatPushEnvelope } from './notification-language.js';
 import 'dotenv/config';
 import { HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -1658,9 +1658,8 @@ async function sendMessagePush({ house, message, sender, bodyOverride = null }) 
   }
 
   try {
-    const response = await firebaseMessaging.sendEachForMulticast({
-      tokens,
-      notification: { title, body },
+    const response = await firebaseMessaging.sendEachForMulticast(chatPushEnvelope({
+      tokens, title, body,
       data: pushData({
         type: 'messageCreated',
         messageId: message.id,
@@ -1676,31 +1675,7 @@ async function sendMessagePush({ house, message, sender, bodyOverride = null }) 
         encryptionAlgorithm: message.encryptionAlgorithm,
         encryptionVersion: message.encryptionVersion,
       }),
-      android: {
-        priority: 'high',
-        notification: {
-          channelId: notificationChannels.chatMessages,
-          tag: 'hoomy-family-chat',
-          icon: 'ic_notification_house',
-          sound: 'default',
-          priority: 'high',
-          visibility: 'public',
-        },
-      },
-      apns: {
-        headers: {
-          'apns-priority': '10',
-          'apns-push-type': 'alert',
-        },
-        payload: {
-          aps: {
-            alert: { title, body },
-            sound: 'default',
-            'thread-id': 'com.idea.hoomy.hoomy.FAMILY_CHAT',
-          },
-        },
-      },
-    });
+    }));
 
     removeBadPushTokens(tokens, response);
     logPushFailures('Message', response, tokenOwners);
@@ -2090,7 +2065,7 @@ function createHouseCode({ id, name, createdAt }) {
 app.get('/health', (_req, res) => {
   res.json({
     ok: true,
-    capabilities: { adminRealNames: true },
+    capabilities: { adminRealNames: true, androidChatDataOnly: true },
     name: 'hoomy-backend',
     firebaseAdminConfigured: Boolean(firebaseMessaging),
     firebaseConfigStatus,
@@ -3613,6 +3588,20 @@ app.post('/houses/:houseId/alerts', requireAuth, requireHouseMember, asyncRoute(
     console.warn('Alert push failed:', error.message);
   });
   res.status(201).json(alert);
+}));
+
+app.post('/houses/:houseId/alerts/:alertId/acknowledgement', requireAuth, requireHouseMember, asyncRoute(async (req, res) => {
+  const alert = db.alerts.find(item => item.id === req.params.alertId && item.houseId === req.house.id);
+  if (!alert) return res.status(404).json({ message: 'Request not found' });
+  if (alert.type === 'announcement' || alert.status === 'bought') return res.status(400).json({ message: 'Only open need requests can be acknowledged' });
+  if (!['seen', 'doing'].includes(req.body.status)) return res.status(400).json({ message: 'Choose seen or doing' });
+  alert.acknowledgements ||= [];
+  const previous = alert.acknowledgements.find(item => item.userId === req.user.id);
+  if (previous) { previous.status = req.body.status; previous.updatedAt = new Date().toISOString(); }
+  else alert.acknowledgements.push({ userId: req.user.id, status: req.body.status, updatedAt: new Date().toISOString() });
+  await persistDbNow();
+  houseChannel(req.house.id).emit('alertUpdated', alert);
+  res.json(alert);
 }));
 
 app.post('/houses/:houseId/alerts/:alertId/replies', requireAuth, requireHouseMember, asyncRoute(async (req, res) => {
