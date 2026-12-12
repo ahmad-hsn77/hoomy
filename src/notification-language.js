@@ -5,7 +5,7 @@ export function localizedNotification(payload, languageCode) {
   const announcement = data.alertType === 'announcement';
   const reminder = data.type === 'reminderCreated';
   const emergency = data.emergency === 'true';
-  const prefix = announcement ? (ar ? 'إعلان العائلة' : 'Family announcement') : reminder
+  const prefix = announcement ? (emergency ? (ar ? 'إعلان عائلي طارئ' : 'Emergency family announcement') : (ar ? 'إعلان العائلة' : 'Family announcement')) : reminder
     ? (ar ? 'تذكير العائلة' : 'Family reminder')
     : emergency
       ? (ar ? 'احتياج طارئ' : 'Emergency need')
@@ -44,4 +44,12 @@ export async function sendLocalizedNotification(messaging, payload, owners) {
   }
   const successCount = responses.filter((response) => response.success).length;
   return { responses, successCount, failureCount: responses.length - successCount };
+}
+
+// Android owns its accumulated chat preview; APNs keeps native alert delivery.
+export function chatPushEnvelope({ tokens, data, title, body }) {
+  return { tokens, data, android: { priority: 'high', ttl: 86400000 },
+    apns: { headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
+      payload: { aps: { alert: { title, body }, sound: 'default',
+        'thread-id': 'com.idea.hoomy.hoomy.FAMILY_CHAT' } } } };
 }
