@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hoomy Admin Dashboard</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="Admin navigation">
+        <div class="brand-block">
+          <div class="brand-mark">H</div>
+          <div>
+            <div class="brand-title">Hoomy Admin</div>
+            <div class="brand-subtitle">Operations console</div>
+          </div>
+        </div>
+        <nav class="nav-list" id="navList"></nav>
+      </aside>
+
+      <main class="main">
+        <header class="topbar">
+          <div>
+            <h1 id="pageTitle">Overview Dashboard</h1>
+            <p id="pageSubtitle">Live family app operations snapshot.</p>
+          </div>
+          <div class="topbar-actions">
+            <label class="search-field">
+              <span class="search-icon">⌕</span>
+              <input id="globalSearch" type="search" placeholder="Search users, houses, reports..." />
+            </label>
+            <button class="icon-button" type="button" title="Refresh data" id="refreshButton">↻</button>
+            <div id="accountMenu" class="account-menu-slot"></div>
+          </div>
+        </header>
+
+        <section id="content" class="content" aria-live="polite"></section>
+      </main>
+    </div>
+
+    <script src="announcements.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

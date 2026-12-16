@@ -4,6 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "build:dashboard": "node scripts/build-dashboard.js",
+    "prestart": "npm run build:dashboard",
     "dev": "node --watch src/server.js",
     "start": "node src/server.js",
     "test:location": "node --test test/location-*.test.js",

@@ -12,9 +12,9 @@ export function needsAdminUpdate(targetVersion, installedVersion) {
   return false;
 }
 
-export function queueAdminMessage(db, { recipients, title, body, targetVersion = null,
+export function queueAdminMessage(db, { recipients, title, body, targetVersion = null, emergency = false,
   id = randomUUID(), createdAt = new Date().toISOString() }) {
-  const message = { id, title, body, createdAt, ...(targetVersion ? { targetVersion } : {}),
+  const message = { id, title, body, createdAt, ...(emergency ? { emergency: true } : {}), ...(targetVersion ? { targetVersion } : {}),
     recipientIds: [...new Set(recipients.map((user) => String(user.id)))], readBy: [] };
   db.adminMessages.unshift(message);
   db.adminMessages = db.adminMessages.slice(0, 500);
@@ -23,11 +23,11 @@ export function queueAdminMessage(db, { recipients, title, body, targetVersion =
 
 export function pendingAdminMessages(db, userId, installedVersion) {
   return db.adminMessages
-    .filter((message) => message.recipientIds.includes(String(userId)) &&
+    .filter((message) => message.active !== false && message.recipientIds.includes(String(userId)) &&
       !message.readBy.includes(String(userId)) && needsAdminUpdate(message.targetVersion, installedVersion))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
     .slice(0, 500)
-    .map(({ id, title, body, createdAt }) => ({ id, title, body, createdAt }));
+    .map(({ id, title, body, createdAt, emergency }) => ({ id, title, body, createdAt, ...(emergency ? { emergency: true } : {}) }));
 }
 
 export function acknowledgeAdminMessage(db, userId, messageId) {
@@ -45,7 +45,7 @@ export function importLegacyAdminMessages(db) {
   const ids = new Set(db.adminMessages.map((message) => message.id));
   for (const log of db.notificationLogs) {
     if (log.type !== 'admin' || !log.meta?.sentByAdminId ||
-        log.meta?.type === 'reportUpdated' || log.meta?.adminMessageId || ids.has(log.id)) continue;
+        log.meta?.type === 'reportUpdated' || log.meta?.deliveryMode === 'notificationOnly' || log.meta?.adminMessageId || ids.has(log.id)) continue;
     const recipients = [...new Set((log.deliveryLog || []).map((item) => item.userId).filter(Boolean))];
     if (!recipients.length) continue;
     db.adminMessages.push({ id: log.id, title: log.title, body: log.body,

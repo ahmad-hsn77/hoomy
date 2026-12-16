@@ -14,6 +14,7 @@ import fs from 'node:fs/promises';
 import jwt from 'jsonwebtoken';
 import { MongoClient } from 'mongodb';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Server } from 'socket.io';
 import { v4 as uuid } from 'uuid';
 import { canReceiveHouseLocation, createLocationCipher, isSecureTransport, redactLocation, validLocation } from './location-security.js';
@@ -39,6 +40,26 @@ app.use((req, res, next) => {
   next();
 });
 // Operational dashboard access does not confer access to family coordinates.
+// Same-process API alias preserves all existing auth, permission and privacy middleware.
+app.use((req, _res, next) => {
+  if (req.url === '/api' || req.url.startsWith('/api/') || req.url.startsWith('/api?')) {
+    req.url = req.url.slice(4) || '/';
+  }
+  next();
+});
+app.get('/dashboard', (req, res, next) => {
+  if (req.path.endsWith('/')) return next();
+  res.redirect(302, '/dashboard/');
+});
+app.use('/dashboard/', express.static(fileURLToPath(new URL('../public/dashboard/', import.meta.url)), {
+  dotfiles: 'deny',
+  setHeaders(res) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'same-origin');
+  },
+}));
 app.use('/admin', (_req, res, next) => {
   const json = res.json.bind(res);
   res.json = (body) => json(redactLocation(body));
