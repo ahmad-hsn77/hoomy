@@ -16,12 +16,9 @@ const navItems = [
 ];
 
 const liveBackendUrl = "/api";
-const legacyLocalBackendUrl = "http://127.0.0.1:3000";
-const savedApiUrl = localStorage.getItem("hoomyAdminApiUrl");
-const initialApiUrl =
-  !savedApiUrl || savedApiUrl === legacyLocalBackendUrl || savedApiUrl.includes("up.railway.app")
-    ? liveBackendUrl
-    : savedApiUrl;
+localStorage.removeItem("hoomyAdminApiUrl");
+localStorage.removeItem("hoomyAdminSessionToken");
+localStorage.removeItem("hoomyAdminActor");
 localStorage.removeItem("hoomyNotificationSendLogs");
 const savedNotificationLogs = [];
 
@@ -31,9 +28,8 @@ const state = {
   status: "all",
   offset: 0,
   limit: 10,
-  apiUrl: initialApiUrl,
-  authToken: localStorage.getItem("hoomyAdminSessionToken") || "",
-  admin: JSON.parse(localStorage.getItem("hoomyAdminActor") || "null"),
+  apiUrl: liveBackendUrl,
+  admin: null,
   loginMode: "email",
   loginError: "",
   announcementDraft: { title: "", body: "", target: "all", userIds: [] },
@@ -51,10 +47,6 @@ const state = {
   reportUnreadCount: 0,
 };
 
-if (savedApiUrl !== initialApiUrl) {
-  localStorage.setItem("hoomyAdminApiUrl", initialApiUrl);
-}
-
 const content = document.querySelector("#content");
 const navList = document.querySelector("#navList");
 const title = document.querySelector("#pageTitle");
@@ -62,7 +54,7 @@ const subtitle = document.querySelector("#pageSubtitle");
 const globalSearch = document.querySelector("#globalSearch");
 const accountMenu = document.querySelector("#accountMenu");
 
-function init() {
+async function init() {
   navList.innerHTML = navItems
     .map((item) => `<button class="nav-item" data-page="${item.id}"><span class="nav-icon">${icon(item.icon)}</span><span>${item.label}</span>${["reports", "feedback"].includes(item.id) ? '<span class="report-unread-badge" data-report-nav-badge hidden></span>' : ''}</button>`)
     .join("");
@@ -88,9 +80,13 @@ function init() {
   });
   document.querySelector("#refreshButton").addEventListener("click", () => render(state.page));
   accountMenu.addEventListener("click", handleAccountMenuClick);
-  accountMenu.addEventListener("submit", handleAccountMenuSubmit);
   content.addEventListener("click", handleContentClick);
   content.addEventListener("submit", handleContentSubmit);
+  try {
+    state.admin = (await api("/admin/auth/me")).admin;
+  } catch (error) {
+    if (error.status !== 401) state.loginError = error.message;
+  }
   render("overview");
   setInterval(refreshReportBadges, 30000);
   document.addEventListener("visibilitychange", () => {
@@ -105,13 +101,13 @@ function reportUnreadBadge(report) {
 
 let refreshingReportBadges = false;
 async function refreshReportBadges() {
-  if (!state.authToken || !hasPermission('reports:view') || document.hidden || refreshingReportBadges) return;
-  const token = state.authToken;
+  if (!state.admin || !hasPermission('reports:view') || document.hidden || refreshingReportBadges) return;
+  const admin = state.admin;
   refreshingReportBadges = true;
   try {
     const ids = [...document.querySelectorAll('[data-report-badge]')].map((node) => node.dataset.reportBadge);
     const data = await api(`/admin/feedback/unread?ids=${encodeURIComponent(ids.join(','))}`);
-    if (state.authToken !== token) return;
+    if (state.admin !== admin) return;
     state.reportUnreadCount = data.unreadCount;
     document.querySelectorAll('[data-report-nav-badge]').forEach((node) => updateReportBadge(node, data.unreadCount));
     const counts = new Map(data.reports.map((report) => [report.id, report.unreadCount]));
@@ -129,7 +125,7 @@ function updateReportBadge(node, count) {
 }
 
 async function render(pageId = state.page) {
-  if (!state.authToken) {
+  if (!state.admin) {
     state.reportUnreadCount = 0;
     document.querySelectorAll('[data-report-nav-badge]').forEach((node) => updateReportBadge(node, 0));
     document.body.classList.add("logged-out");
@@ -199,9 +195,10 @@ async function api(path, options = {}) {
   try {
     response = await fetch(`${state.apiUrl}${path}`, {
       ...options,
+      credentials: "same-origin",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${state.authToken}`,
+        "X-Hoomy-Dashboard": "1",
         ...(options.headers || {}),
       },
     });
@@ -223,7 +220,14 @@ async function api(path, options = {}) {
       throw new Error(`Backend route not found: ${path.split('?')[0]}. Check the dashboard backend URL and deploy the latest backend files to Railway.`);
     }
     if (response.status === 401) {
-      throw new Error("Admin session expired or rejected. Sign in again, or verify your configured admin token.");
+      const error = new Error("Admin session expired. Sign in again.");
+      error.status = 401;
+      if (state.admin && path !== "/admin/auth/logout") {
+        clearDashboardAccount();
+        state.loginError = error.message;
+        render();
+      }
+      throw error;
     }
     if (response.status === 403) {
       throw new Error(body.message || "Your admin account does not have permission for this action.");
@@ -238,7 +242,8 @@ async function authApi(path, body) {
   try {
     response = await fetch(`${state.apiUrl}${path}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Hoomy-Dashboard": "1" },
       body: JSON.stringify(body),
     });
   } catch (error) {
@@ -664,7 +669,7 @@ function loginScreen() {
         <form class="stack" data-form="${state.loginMode === "token" ? "token-login" : "email-login"}">
           <label class="form-field">
             <span>Backend URL</span>
-            <input class="field" id="loginApiUrl" value="${escapeHtml(state.apiUrl)}" />
+            <input class="field" value="${escapeHtml(state.apiUrl)}" readonly />
           </label>
           ${
             state.loginMode === "token"
@@ -683,7 +688,7 @@ function loginScreen() {
 }
 
 function renderAccountMenu() {
-  if (!state.authToken) {
+  if (!state.admin) {
     accountMenu.innerHTML = "";
     return;
   }
@@ -703,13 +708,6 @@ function renderAccountMenu() {
                   <div class="entity-sub">${escapeHtml(label(state.admin?.role || "admin"))}</div>
                 </div>
               </div>
-              <form class="stack" data-form="account-settings">
-                <label class="form-field">
-                  <span>Backend URL</span>
-                  <input class="field" id="accountApiUrlInput" value="${escapeHtml(state.apiUrl)}" />
-                </label>
-                <button class="button primary" type="submit">Save URL</button>
-              </form>
               <button class="button account-logout" type="button" data-action="logout">Log Out</button>
             </div>`
           : ""
@@ -1104,34 +1102,31 @@ async function handleContentClick(event) {
   }
 }
 
-function handleAccountMenuClick(event) {
+async function handleAccountMenuClick(event) {
   const action = event.target.closest("[data-action]")?.dataset.action;
   if (action === "toggle-account-menu") {
     state.accountMenuOpen = !state.accountMenuOpen;
     renderAccountMenu();
   } else if (action === "logout") {
-    state.authToken = "";
-    state.admin = null;
-    state.announcementDraft = { title: "", body: "", target: "all", userIds: [] };
-    state.announcementResult = null;
-    state.announcementUsers = [];
-    state.accountMenuOpen = false;
-    state.drawer = null;
-    state.modal = null;
-    localStorage.removeItem("hoomyAdminSessionToken");
-    localStorage.removeItem("hoomyAdminActor");
+    try {
+      await api("/admin/auth/logout", { method: "POST" });
+    } catch (error) {
+      window.alert(error.message);
+      return;
+    }
+    clearDashboardAccount();
     render();
   }
 }
 
-function handleAccountMenuSubmit(event) {
-  const form = event.target.closest("[data-form='account-settings']");
-  if (!form) return;
-  event.preventDefault();
-  state.apiUrl = document.querySelector("#accountApiUrlInput").value.trim().replace(/\/$/, "");
-  localStorage.setItem("hoomyAdminApiUrl", state.apiUrl);
+function clearDashboardAccount() {
+  state.admin = null;
+  state.announcementDraft = { title: "", body: "", target: "all", userIds: [] };
+  state.announcementResult = null;
+  state.announcementUsers = [];
   state.accountMenuOpen = false;
-  renderAccountMenu();
+  state.drawer = null;
+  state.modal = null;
 }
 
 async function handleContentSubmit(event) {
@@ -1191,23 +1186,19 @@ async function handleContentSubmit(event) {
 
   try {
     if (formType === "email-login" || formType === "token-login") {
-      state.apiUrl = document.querySelector("#loginApiUrl").value.trim().replace(/\/$/, "");
-      localStorage.setItem("hoomyAdminApiUrl", state.apiUrl);
-      const payload =
-        formType === "token-login"
-          ? await authApi("/admin/auth/token-login", {
-              token: document.querySelector("#loginToken").value.trim(),
-            })
-          : await authApi("/admin/auth/login", {
-              email: document.querySelector("#loginEmail").value.trim(),
-              password: document.querySelector("#loginPassword").value,
-            });
-      state.authToken = payload.token;
-      state.admin = payload.admin;
+      if (formType === "token-login") {
+        await authApi("/admin/auth/token-login", {
+          token: document.querySelector("#loginToken").value.trim(),
+        });
+      } else {
+        await authApi("/admin/auth/login", {
+          email: document.querySelector("#loginEmail").value.trim(),
+          password: document.querySelector("#loginPassword").value,
+        });
+      }
+      state.admin = (await api("/admin/auth/me")).admin;
       state.loginError = "";
       state.accountMenuOpen = false;
-      localStorage.setItem("hoomyAdminSessionToken", payload.token);
-      localStorage.setItem("hoomyAdminActor", JSON.stringify(payload.admin));
       render("overview");
       return;
     }
