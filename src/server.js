@@ -602,9 +602,43 @@ function requireAuth(req, res, next) {
   }
 }
 
+const dashboardSessions = new Map();
+const dashboardSessionLifetime = 12 * 60 * 60 * 1000;
+const dashboardCookie = 'hoomy_admin_session';
+const dashboardCookieOptions = { httpOnly: true, sameSite: 'strict', path: '/api/admin' };
+
+setInterval(() => {
+  for (const [id, session] of dashboardSessions) {
+    if (session.expiresAt <= Date.now()) dashboardSessions.delete(id);
+  }
+}, 60_000).unref();
+
+function dashboardSessionId(req) {
+  return /(?:^|;\s*)hoomy_admin_session=([a-f0-9]{64})(?=;|$)/.exec(req.headers.cookie || '')?.[1];
+}
+
+function dashboardRequest(req) {
+  return req.get('X-Hoomy-Dashboard') === '1' &&
+    [undefined, 'same-origin'].includes(req.get('Sec-Fetch-Site'));
+}
+
+function respondToAdminLogin(req, res, admin) {
+  const token = signAdmin(admin);
+  res.set('Cache-Control', 'no-store');
+  if (!req.get('X-Hoomy-Dashboard')) return res.json({ token, admin: publicAdmin(admin) });
+  if (!dashboardRequest(req)) return res.status(403).json({ message: 'Dashboard origin rejected' });
+  dashboardSessions.delete(dashboardSessionId(req));
+  const id = randomBytes(32).toString('hex');
+  dashboardSessions.set(id, { token, expiresAt: Date.now() + dashboardSessionLifetime });
+  res.cookie(dashboardCookie, id, { ...dashboardCookieOptions, secure: req.secure || requireHttps, maxAge: dashboardSessionLifetime });
+  return res.json({ admin: publicAdmin(admin) });
+}
+
 function requireAdmin(req, res, next) {
   const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  const session = dashboardRequest(req) ? dashboardSessions.get(dashboardSessionId(req)) : null;
+  const token = header.startsWith('Bearer ') ? header.slice(7) :
+    session?.expiresAt > Date.now() ? session.token : null;
   const expectedToken = adminDashboardToken || fallbackAdminDashboardToken;
   if (!token) return res.status(401).json({ message: 'Missing admin session' });
 
@@ -2141,7 +2175,7 @@ app.post('/admin/auth/token-login', (req, res) => {
     description: 'Super admin signed in with dashboard token',
     tone: 'success',
   });
-  res.json({ token: signAdmin(admin), admin: publicAdmin(admin) });
+  respondToAdminLogin(req, res, admin);
 });
 
 app.post('/admin/auth/login', async (req, res) => {
@@ -2164,11 +2198,18 @@ app.post('/admin/auth/login', async (req, res) => {
     tone: 'success',
   });
   persistDb();
-  res.json({ token: signAdmin(admin), admin: publicAdmin(admin) });
+  respondToAdminLogin(req, res, admin);
+});
+
+app.post('/admin/auth/logout', (req, res) => {
+  if (!dashboardRequest(req)) return res.status(403).json({ message: 'Dashboard origin rejected' });
+  dashboardSessions.delete(dashboardSessionId(req));
+  res.clearCookie(dashboardCookie, { ...dashboardCookieOptions, secure: req.secure || requireHttps });
+  res.set('Cache-Control', 'no-store').json({ ok: true });
 });
 
 app.get('/admin/auth/me', requireAdmin, (req, res) => {
-  res.json({ admin: req.adminActor });
+  res.set('Cache-Control', 'no-store').json({ admin: req.adminActor });
 });
 
 app.get('/admin/overview', requireAdmin, (_req, res) => {
