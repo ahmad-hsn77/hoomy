@@ -4,6 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Hoomy Admin Dashboard</title>
+    <script src="theme.js" defer></script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -31,13 +32,16 @@
             <h1 id="pageTitle">Overview Dashboard</h1>
             <p id="pageSubtitle">Live family app operations snapshot.</p>
           </div>
-          <div class="topbar-actions">
-            <label class="search-field">
-              <span class="search-icon">⌕</span>
-              <input id="globalSearch" type="search" placeholder="Search users, houses, reports..." />
-            </label>
-            <button class="icon-button" type="button" title="Refresh data" id="refreshButton">↻</button>
-            <div id="accountMenu" class="account-menu-slot"></div>
+          <div class="topbar-controls">
+            <div class="topbar-actions">
+              <label class="search-field">
+                <span class="search-icon">⌕</span>
+                <input id="globalSearch" type="search" placeholder="Search users, houses, reports..." />
+              </label>
+              <button class="icon-button" type="button" title="Refresh data" id="refreshButton">↻</button>
+              <div id="accountMenu" class="account-menu-slot"></div>
+            </div>
+            <button class="icon-button theme-toggle" type="button" id="themeToggle" aria-label="Dark mode" aria-pressed="false" title="Dark mode">☾</button>
           </div>
         </header>
 
