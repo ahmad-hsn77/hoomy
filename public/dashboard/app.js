@@ -513,7 +513,7 @@ async function notifications() {
       <button class="button primary" data-action="open-announcements">Create announcement</button>
     </section>
     <section class="card">
-      <div class="card-header"><div><h2 class="card-title">Notification Log</h2><p class="card-subtitle">Every notification order from the app and dashboard, including success and failure details.</p></div></div>
+      <div class="card-header"><div><h2 class="card-title">Notification Log</h2><p class="card-subtitle">Recent push send results from the app and dashboard.</p></div></div>
       ${notificationSendLog()}
     </section>
     <section class="card">
@@ -924,14 +924,19 @@ function notificationSendLog() {
 }
 
 function notificationLogItem(entry) {
+  const failed = ['failed', 'failure', 'error', 'danger'].includes(entry.status);
+  const statusLabel = failed ? 'Failed' : label(entry.status || 'unknown');
+  const statusTone = failed ? 'danger' : entry.status || 'info';
   const deliveryRows = entry.deliveryLog?.length
     ? table(["Recipient", "Device", "Status", "Detail"], entry.deliveryLog.map((item) => [
       entity(item.userName, item.userId, "NT"),
       escapeHtml(item.tokenPrefix ? `${item.tokenPrefix}...` : "-"),
-      pill(item.status === "success" ? "Delivered" : "Failed", item.status === "success" ? "success" : "danger"),
+      pill(item.status === "success" ? "Accepted" : "Failed", item.status === "success" ? "success" : "danger"),
       escapeHtml(item.status === "success" ? "Accepted by Firebase" : item.message || item.code || "Failed"),
     ]))
-    : `<div class="empty-note danger-note">${escapeHtml(entry.summary || "Send failed before any device token accepted the request.")}</div>`;
+    : `<div class="empty-note${failed ? ' danger-note' : ''}">${escapeHtml(entry.summary || (failed
+      ? 'The send attempt failed. Per-device details are unavailable.'
+      : 'Per-device details are unavailable for this entry.'))}</div>`;
   const recipientCount = entry.recipientCount ?? 0;
   const tokenCount = entry.tokenCount ?? 0;
   const meta = `${formatDate(entry.at)} | ${label(entry.type || "notification")} | ${recipientCount} recipient(s) | ${tokenCount} token(s)`;
@@ -942,7 +947,7 @@ function notificationLogItem(entry) {
           <div class="entity-main">${escapeHtml(entry.title || "Notification")}</div>
           <div class="entity-sub">${escapeHtml(meta)}</div>
         </div>
-        ${pill(entry.summary || entry.status, entry.status)}
+        ${pill(statusLabel, statusTone)}
       </div>
       ${entry.body ? `<p class="notification-log-body">${escapeHtml(entry.body)}</p>` : ""}
       ${deliveryRows}
