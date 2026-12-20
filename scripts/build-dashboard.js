@@ -10,7 +10,7 @@ try { await fs.access(source); } catch {
   process.exit(0);
 }
 await fs.mkdir(destination, { recursive: true });
-for (const name of ['index.html', 'app.js', 'announcements.js', 'styles.css']) {
+for (const name of ['index.html', 'app.js', 'announcements.js', 'theme.js', 'styles.css']) {
   await fs.copyFile(new URL(name, source), new URL(name, destination));
 }
 await fs.cp(new URL('assets/', source), new URL('assets/', destination), { recursive: true });
